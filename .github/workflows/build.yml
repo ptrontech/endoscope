@@ -1,0 +1,63 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build release APK
+        id: build
+        continue-on-error: true
+        run: gradle --no-daemon --stacktrace :app:assembleRelease 2>&1 | tee build.log; exit ${PIPESTATUS[0]}
+
+      - name: Publish result to "build" branch
+        if: always()
+        run: |
+          mkdir -p /tmp/out
+          cp build.log /tmp/out/build.log || true
+          if [ -f app/build/outputs/apk/release/app-release-unsigned.apk ]; then
+            cp app/build/outputs/apk/release/app-release-unsigned.apk /tmp/out/app-release-unsigned.apk
+            echo "OK" > /tmp/out/STATUS
+          else
+            echo "FAILED" > /tmp/out/STATUS
+          fi
+          echo "${GITHUB_SHA}" > /tmp/out/SOURCE_COMMIT
+          git config user.name "ptron-build"
+          git config user.email "build@ptrontech.com"
+          git checkout --orphan build-out
+          git rm -rf . > /dev/null
+          rm -rf ./* .gradle 2>/dev/null || true
+          cp /tmp/out/* .
+          git add -A
+          git commit -m "Build ${GITHUB_SHA::7}: $(cat STATUS)"
+          git push -f origin build-out:build
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P-TRON-Endoscope
+          path: |
+            app/build/outputs/apk/release/*.apk
+            build.log
+
+      - name: Fail if build failed
+        if: steps.build.outcome == 'failure'
+        run: exit 1

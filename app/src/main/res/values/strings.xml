@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">P-TRON Endoscope</string>
+    <string name="empty_title">Branche ton endoscope</string>
+    <string name="empty_sub">USB-C · détection automatique · zéro pub</string>
+    <string name="diag">Diagnostic USB</string>
+    <string name="status_wait">En attente de la caméra</string>
+    <string name="status_connecting">Connexion…</string>
+    <string name="status_live">En direct</string>
+    <string name="cam_permission">L\'accès « Caméra » est obligatoire pour lire une caméra USB.</string>
+    <string name="photo_saved">Photo enregistrée dans la galerie</string>
+    <string name="video_saved">Vidéo enregistrée dans la galerie</string>
+    <string name="no_camera">Branche d\'abord la caméra</string>
+    <string name="quality">Qualité vidéo</string>
+</resources>
