@@ -101,6 +101,16 @@ public class MainActivity extends Activity {
     private ImageControls imgCtl;
     private long lastShotAt = 0;
 
+    // « Photo nette » : rafale de 8 images fusionnées
+    private static final int BURST = 8;
+    private boolean stackMode;
+    private List<int[]> burst;
+    private int burstRot;
+    private boolean burstMir;
+    private float burstZoom;
+    private ImageButton btnStack;
+    private TextView busyBadge;
+
     private SharedPreferences prefs;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -141,6 +151,16 @@ public class MainActivity extends Activity {
         sheetScroll = findViewById(R.id.sheetScroll);
         ctlList = findViewById(R.id.ctlList);
         imgCtl = new ImageControls(prefs);
+        btnStack = findViewById(R.id.btnStack);
+        busyBadge = findViewById(R.id.busyBadge);
+        stackMode = prefs.getBoolean("stack", true);
+        btnStack.setOnClickListener(v -> {
+            stackMode = !stackMode;
+            prefs.edit().putBoolean("stack", stackMode).apply();
+            updateToolState();
+            toast(stackMode ? "Photo nette : 8 images fusionnées, tiens 1 s sans bouger"
+                    : "Photo nette désactivée (photo instantanée)");
+        });
 
         try {
             sound = new MediaActionSound();
@@ -354,6 +374,7 @@ public class MainActivity extends Activity {
         @Override
         public void onCameraClose(UsbDevice device) {
             cameraOpen = false;
+            cancelBurst();
             hideSheet();
             if (cam != null && surfaceTex != null && surfaceAttached) {
                 try { cam.removeSurface(surfaceTex); } catch (Throwable ignored) { }
@@ -470,6 +491,7 @@ public class MainActivity extends Activity {
         @Override
         public void onSurfaceTextureUpdated(SurfaceTexture st) {
             lastFrameAt = System.currentTimeMillis();
+            if (burst != null && burst.size() < BURST) grabBurstFrame();
         }
     };
 
@@ -568,8 +590,12 @@ public class MainActivity extends Activity {
             return;
         }
         long now = System.currentTimeMillis();
-        if (now - lastShotAt < 700) return;
+        if (now - lastShotAt < 700 || burst != null) return;
         lastShotAt = now;
+        if (stackMode) {
+            startBurst();
+            return;
+        }
         flashScreen();
         if (sound != null) sound.play(MediaActionSound.SHUTTER_CLICK);
         final int rot = rotation;
@@ -622,6 +648,10 @@ public class MainActivity extends Activity {
 
     /** Applique zoom, rotation et miroir (comme à l'écran) puis enregistre dans la galerie. */
     private void finishPhoto(Bitmap src, int rot, boolean mir, float z) {
+        finishPhoto(src, rot, mir, z, getString(R.string.photo_saved));
+    }
+
+    private void finishPhoto(Bitmap src, int rot, boolean mir, float z, final String okMessage) {
         try {
             int w = src.getWidth(), h = src.getHeight();
             int cw = Math.max(1, Math.round(w / z));
@@ -639,7 +669,7 @@ public class MainActivity extends Activity {
                     lastIsVideo = false;
                     prefs.edit().putString("last", uri.toString()).putBoolean("lastVideo", false).apply();
                     setThumb(small);
-                    toast(getString(R.string.photo_saved));
+                    toast(okMessage);
                 } else {
                     toast("Échec de l'enregistrement de la photo");
                 }
@@ -711,6 +741,77 @@ public class MainActivity extends Activity {
         }
         finishPending(uri);
         return uri;
+    }
+
+    private final Runnable burstTimeout = this::finishBurst;
+
+    private void startBurst() {
+        burst = new ArrayList<>();
+        burstRot = rotation;
+        burstMir = mirror;
+        burstZoom = zoom;
+        if (sound != null) sound.play(MediaActionSound.SHUTTER_CLICK);
+        showBusy("Ne bouge pas…");
+        ui.postDelayed(burstTimeout, 2500);
+    }
+
+    private void grabBurstFrame() {
+        try {
+            if (!preview.isAvailable()) return;
+            Bitmap b = preview.getBitmap(vw, vh);
+            if (b == null) return;
+            int[] px = new int[vw * vh];
+            b.getPixels(px, 0, vw, 0, 0, vw, vh);
+            b.recycle();
+            burst.add(px);
+            if (burst.size() >= BURST) finishBurst();
+        } catch (Throwable t) {
+            finishBurst();
+        }
+    }
+
+    private void finishBurst() {
+        ui.removeCallbacks(burstTimeout);
+        final List<int[]> frames = burst;
+        burst = null;
+        if (frames == null) return;
+        flashScreen();
+        final int rot = burstRot, w = vw, h = vh;
+        final boolean mir = burstMir;
+        final float z = burstZoom;
+        if (frames.size() < 2) {
+            hideBusy();
+            photoFromPreview(rot, mir, z);
+            return;
+        }
+        showBusy("Traitement…");
+        io.execute(() -> {
+            try {
+                Stacker.Result r = Stacker.stack(frames, w, h, 2);
+                Bitmap bmp = Bitmap.createBitmap(r.argb, r.width, r.height, Bitmap.Config.ARGB_8888);
+                finishPhoto(bmp, rot, mir, z, "Photo nette enregistrée (" + r.width + "×" + r.height
+                        + ", " + r.framesUsed + " images)");
+            } catch (Throwable t) {
+                ui.post(() -> toast("Photo nette impossible : " + t.getMessage()));
+            } finally {
+                ui.post(this::hideBusy);
+            }
+        });
+    }
+
+    private void cancelBurst() {
+        ui.removeCallbacks(burstTimeout);
+        burst = null;
+        hideBusy();
+    }
+
+    private void showBusy(String text) {
+        busyBadge.setText(text);
+        busyBadge.setVisibility(View.VISIBLE);
+    }
+
+    private void hideBusy() {
+        busyBadge.setVisibility(View.GONE);
     }
 
     private void flashScreen() {
@@ -1061,6 +1162,7 @@ public class MainActivity extends Activity {
         rotLabel.setText(rotation + "°");
         btnRotate.setBackgroundResource(rotation != 0 ? R.drawable.bg_icon_on : R.drawable.bg_icon);
         btnMirror.setBackgroundResource(mirror ? R.drawable.bg_icon_on : R.drawable.bg_icon);
+        if (btnStack != null) btnStack.setBackgroundResource(stackMode ? R.drawable.bg_icon_on : R.drawable.bg_icon);
     }
 
     private void toast(String s) {
