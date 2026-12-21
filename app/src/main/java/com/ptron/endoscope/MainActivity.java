@@ -28,6 +28,7 @@ import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.GestureDetector;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.TextureView;
@@ -35,6 +36,8 @@ import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -42,6 +45,7 @@ import com.herohan.uvcapp.CameraException;
 import com.herohan.uvcapp.CameraHelper;
 import com.herohan.uvcapp.ICameraHelper;
 import com.herohan.uvcapp.ImageCapture;
+import com.herohan.uvcapp.ImageCaptureConfig;
 import com.herohan.uvcapp.VideoCapture;
 import com.herohan.uvcapp.VideoCaptureConfig;
 import com.serenegiant.usb.Size;
@@ -91,6 +95,11 @@ public class MainActivity extends Activity {
     private TextView statusText, btnQuality, recBadge, zoomBadge, rotLabel, emptySub;
     private ImageButton btnShutter, btnRecord, btnRotate, btnMirror, btnUsb;
     private ImageView thumb;
+    private View sheet;
+    private ScrollView sheetScroll;
+    private LinearLayout ctlList;
+    private ImageControls imgCtl;
+    private long lastShotAt = 0;
 
     private SharedPreferences prefs;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -128,6 +137,10 @@ public class MainActivity extends Activity {
         btnMirror = findViewById(R.id.btnMirror);
         btnUsb = findViewById(R.id.btnUsb);
         thumb = findViewById(R.id.thumb);
+        sheet = findViewById(R.id.sheet);
+        sheetScroll = findViewById(R.id.sheetScroll);
+        ctlList = findViewById(R.id.ctlList);
+        imgCtl = new ImageControls(prefs);
 
         try {
             sound = new MediaActionSound();
@@ -162,6 +175,15 @@ public class MainActivity extends Activity {
         btnUsb.setOnClickListener(v -> showUsbDiagnostic());
         findViewById(R.id.btnDiag).setOnClickListener(v -> showUsbDiagnostic());
         findViewById(R.id.btnGallery).setOnClickListener(v -> openLast());
+        findViewById(R.id.btnTune).setOnClickListener(v -> toggleSheet());
+        findViewById(R.id.btnCloseSheet).setOnClickListener(v -> hideSheet());
+        findViewById(R.id.btnReset).setOnClickListener(v -> {
+            if (cam == null || !cameraOpen) return;
+            imgCtl.resetAll(cam.getUVCControl(), () -> {
+                toast("Réglages d'origine rétablis");
+                buildSheet();
+            });
+        });
 
         updateToolState();
         showWaiting(getString(R.string.status_wait), COLOR_WAIT);
@@ -193,6 +215,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         io.shutdown();
+        imgCtl.shutdown();
         if (sound != null) sound.release();
     }
 
@@ -253,7 +276,14 @@ public class MainActivity extends Activity {
         VideoCaptureConfig vcfg = cam.getVideoCaptureConfig();
         if (vcfg != null) {
             vcfg.setAudioCaptureEnable(false); // l'endoscope n'a pas de micro
+            vcfg.setBitRate(16 * 1000 * 1000); // vidéo plus nette (16 Mbit/s)
             cam.setVideoCaptureConfig(vcfg);
+        }
+        ImageCaptureConfig icfg = cam.getImageCaptureConfig();
+        if (icfg != null) {
+            icfg.setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY);
+            icfg.setJpegCompressionQuality(100);
+            cam.setImageCaptureConfig(icfg);
         }
         cam.setStateCallback(stateCallback);
     }
@@ -310,11 +340,21 @@ public class MainActivity extends Activity {
             showLive();
             attachSurface();
             layoutPreview();
+
+            // bouton photo du câble (si la caméra en a un)
+            cam.setButtonCallback((button, state) -> {
+                if (state != 0) ui.post(() -> takePhoto());
+            });
+            // réglages image mémorisés
+            ui.postDelayed(() -> {
+                if (cam != null && cameraOpen) imgCtl.applySaved(cam.getUVCControl());
+            }, 700);
         }
 
         @Override
         public void onCameraClose(UsbDevice device) {
             cameraOpen = false;
+            hideSheet();
             if (cam != null && surfaceTex != null && surfaceAttached) {
                 try { cam.removeSurface(surfaceTex); } catch (Throwable ignored) { }
             }
@@ -488,6 +528,12 @@ public class MainActivity extends Activity {
                 });
         final GestureDetector taps = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
             @Override
+            public boolean onSingleTapConfirmed(MotionEvent e) {
+                if (sheet.getVisibility() == View.VISIBLE) hideSheet();
+                return true;
+            }
+
+            @Override
             public boolean onDoubleTap(MotionEvent e) {
                 zoom = (zoom > 1.05f) ? 1f : 2f;
                 applyTransform();
@@ -521,6 +567,9 @@ public class MainActivity extends Activity {
             toast(getString(R.string.no_camera));
             return;
         }
+        long now = System.currentTimeMillis();
+        if (now - lastShotAt < 700) return;
+        lastShotAt = now;
         flashScreen();
         if (sound != null) sound.play(MediaActionSound.SHUTTER_CLICK);
         final int rot = rotation;
@@ -534,6 +583,10 @@ public class MainActivity extends Activity {
                 public void onImageSaved(ImageCapture.OutputFileResults outputFileResults) {
                     final byte[] data = bos.toByteArray();
                     io.execute(() -> {
+                        if (rot == 0 && !mir && z < 1.01f && data.length > 0) {
+                            saveRawJpeg(data); // qualité d'origine, sans recompression
+                            return;
+                        }
                         Bitmap src = BitmapFactory.decodeByteArray(data, 0, data.length);
                         if (src == null) {
                             ui.post(() -> photoFromPreview(rot, mir, z));
@@ -596,11 +649,31 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String fileName(String ext) {
-        return "ENDO_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ext;
+    private void saveRawJpeg(byte[] data) {
+        try {
+            final Uri uri = insertImage();
+            if (uri == null) throw new Exception("insert");
+            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                if (os == null) throw new Exception("stream");
+                os.write(data);
+            }
+            finishPending(uri);
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inSampleSize = 8;
+            Bitmap small = BitmapFactory.decodeByteArray(data, 0, data.length, o);
+            ui.post(() -> {
+                lastUri = uri;
+                lastIsVideo = false;
+                prefs.edit().putString("last", uri.toString()).putBoolean("lastVideo", false).apply();
+                if (small != null) setThumb(small);
+                toast(getString(R.string.photo_saved));
+            });
+        } catch (Throwable t) {
+            ui.post(() -> toast("Échec de l'enregistrement de la photo"));
+        }
     }
 
-    private Uri saveJpeg(Bitmap bmp) throws Exception {
+    private Uri insertImage() {
         String name = fileName(".jpg");
         ContentValues cv = new ContentValues();
         cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
@@ -614,17 +687,29 @@ public class MainActivity extends Activity {
             dir.mkdirs();
             cv.put(MediaStore.MediaColumns.DATA, new File(dir, name).getAbsolutePath());
         }
-        Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
-        if (uri == null) return null;
-        try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-            if (os == null) return null;
-            bmp.compress(Bitmap.CompressFormat.JPEG, 95, os);
-        }
+        return getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+    }
+
+    private void finishPending(Uri uri) {
         if (Build.VERSION.SDK_INT >= 29) {
             ContentValues done = new ContentValues();
             done.put(MediaStore.MediaColumns.IS_PENDING, 0);
             getContentResolver().update(uri, done, null, null);
         }
+    }
+
+    private String fileName(String ext) {
+        return "ENDO_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ext;
+    }
+
+    private Uri saveJpeg(Bitmap bmp) throws Exception {
+        Uri uri = insertImage();
+        if (uri == null) return null;
+        try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+            if (os == null) return null;
+            bmp.compress(Bitmap.CompressFormat.JPEG, 97, os);
+        }
+        finishPending(uri);
         return uri;
     }
 
@@ -765,6 +850,76 @@ public class MainActivity extends Activity {
                 outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), 22f);
             }
         });
+    }
+
+    // ------------------------------------------------------------------ réglages image
+
+    private void toggleSheet() {
+        if (sheet.getVisibility() == View.VISIBLE) hideSheet();
+        else showSheet();
+    }
+
+    private void showSheet() {
+        if (cam == null || !cameraOpen) {
+            toast(getString(R.string.no_camera));
+            return;
+        }
+        int h = findViewById(R.id.root).getHeight();
+        boolean landscape = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+        android.view.ViewGroup.LayoutParams slp = sheetScroll.getLayoutParams();
+        slp.height = Math.round(h * (landscape ? 0.55f : 0.40f));
+        sheetScroll.setLayoutParams(slp);
+        sheet.setVisibility(View.VISIBLE);
+        sheet.setTranslationY(sheet.getHeight() > 0 ? sheet.getHeight() : 600);
+        sheet.animate().translationY(0).setDuration(220).start();
+        buildSheet();
+    }
+
+    private void buildSheet() {
+        if (cam == null) return;
+        imgCtl.buildInto(ctlList, cam.getUVCControl(), () -> {
+            ctlList.removeAllViews();
+            TextView t = new TextView(this);
+            t.setText("Cette caméra ne propose pas de réglages image.");
+            t.setTextColor(0x99F3F5F7);
+            t.setPadding(0, 16, 0, 16);
+            ctlList.addView(t);
+        });
+    }
+
+    private void hideSheet() {
+        if (sheet == null || sheet.getVisibility() != View.VISIBLE) return;
+        sheet.animate().translationY(sheet.getHeight()).setDuration(180)
+                .withEndAction(() -> sheet.setVisibility(View.GONE)).start();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (sheet.getVisibility() == View.VISIBLE) {
+            hideSheet();
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    /** Boutons volume (ou bouton photo du câble s'il passe par là) = photo. */
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (cameraOpen && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+                || keyCode == KeyEvent.KEYCODE_CAMERA || keyCode == KeyEvent.KEYCODE_FOCUS)) {
+            if (event.getRepeatCount() == 0) takePhoto();
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (cameraOpen && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+                || keyCode == KeyEvent.KEYCODE_CAMERA || keyCode == KeyEvent.KEYCODE_FOCUS)) {
+            return true;
+        }
+        return super.onKeyUp(keyCode, event);
     }
 
     // ------------------------------------------------------------------ qualité
